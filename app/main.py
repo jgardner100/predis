@@ -3025,6 +3025,24 @@ def execute_command(command_parts, is_propagated=False, conn_id=None):
             else list(COMMAND_DOCS.keys())
         )
         return encode_command_docs_response(target_cmds)
+      elif sub == "COUNT":
+        return encode_integer(len(COMMAND_DOCS))
+      elif sub == "INFO":
+        requested = command_parts[2:]
+        out = f"*{len(requested)}\r\n".encode("utf-8")
+        for raw_name in requested:
+          name = raw_name.upper()
+          if name not in COMMAND_DOCS:
+            out += encode_null_bulk_string()
+          else:
+            out += b"*6\r\n"
+            out += encode_bulk_string(name.lower())
+            out += encode_integer(-1)
+            out += encode_array([])
+            out += encode_integer(0)
+            out += encode_integer(0)
+            out += encode_integer(0)
+        return out
     else:
       print(f"Bad command {command} {command_parts}")
       return encode_error("ERR unknown command")
