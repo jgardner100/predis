@@ -3043,6 +3043,9 @@ def execute_command(command_parts, is_propagated=False, conn_id=None):
             out += encode_integer(0)
             out += encode_integer(0)
         return out
+      else:
+        print(f"Bad command subcommand {sub} {command_parts}")
+        return encode_error("ERR unknown command")
     else:
       print(f"Bad command {command} {command_parts}")
       return encode_error("ERR unknown command")
