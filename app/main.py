@@ -9,11 +9,15 @@ import base64
 import os
 import struct
 import hashlib
+import zlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from app.command_handler import COMMAND_DOCS, handle_command
 from app.geospatial_handler import (
     handle_geoadd, handle_geopos, handle_geodist, handle_geosearch,
     geohash_encode, geohash_decode
+)
+from app.bitmaps_handler import (
+    handle_setbit, handle_getbit, handle_bitcount, handle_bitop
 )
 
 
@@ -686,6 +690,77 @@ def deliver_message_to_subscribers(channel_name, message_contents):
 
 
 # ============================================================================
+# GIT OPERATIONS FUNCTIONS
+# ============================================================================
+
+def read_git_blob(blob_sha):
+    """
+    Read a blob from .git/objects directory using the blob SHA.
+    
+    Returns the decompressed content of the blob, or None if not found.
+    The blob format after decompression is: blob <size>\0<content>
+    """
+    if not blob_sha or len(blob_sha) != 40:
+        return None
+    
+    # Construct the path to the blob object
+    # Format: .git/objects/AB/CDEF... where AB are first 2 chars, rest are filename
+    git_dir = ".git"
+    objects_dir = os.path.join(git_dir, "objects")
+    
+    first_two_chars = blob_sha[:2]
+    remaining_chars = blob_sha[2:]
+    
+    blob_path = os.path.join(objects_dir, first_two_chars, remaining_chars)
+    
+    try:
+        with open(blob_path, 'rb') as f:
+            compressed_data = f.read()
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        print(f"Error reading blob file {blob_path}: {e}")
+        return None
+    
+    # Decompress using zlib
+    try:
+        decompressed_data = zlib.decompress(compressed_data)
+    except Exception as e:
+        print(f"Error decompressing blob: {e}")
+        return None
+    
+    # Parse the decompressed data
+    # Format: blob <size>\0<content>
+    try:
+        # Find the null byte separator
+        null_byte_index = decompressed_data.find(b'\0')
+        if null_byte_index == -1:
+            return None
+        
+        # Extract header and content
+        header = decompressed_data[:null_byte_index].decode('utf-8')
+        content = decompressed_data[null_byte_index + 1:]
+        
+        # Verify header format: "blob <size>"
+        parts = header.split(' ')
+        if len(parts) != 2 or parts[0] != 'blob':
+            return None
+        
+        try:
+            size = int(parts[1])
+            if len(content) != size:
+                print(f"Warning: Content size {len(content)} doesn't match declared size {size}")
+        except ValueError:
+            return None
+        
+        return content
+    
+    except Exception as e:
+        print(f"Error parsing blob data: {e}")
+        return None
+
+
+# ============================================================================
 # RDB FILE PARSING FUNCTIONS
 # ============================================================================
 
@@ -989,6 +1064,46 @@ def execute_command(command_parts, is_propagated=False, conn_id=None):
         
         deliver_message_to_subscribers(channel_name, message_contents)
         return encode_integer(subscriber_count)
+    elif command == "INIT":
+        # Initialize a new git repository
+        try:
+            os.makedirs(".git/objects", exist_ok=True)
+            os.makedirs(".git/refs/heads", exist_ok=True)
+            os.makedirs(".git/refs/tags", exist_ok=True)
+            
+            # Create HEAD file
+            with open(".git/HEAD", "w") as f:
+                f.write("ref: refs/heads/master\n")
+            
+            # Create a minimal config file
+            with open(".git/config", "w") as f:
+                f.write("[core]\n")
+                f.write("\trepositoryformatversion = 0\n")
+                f.write("\tfilemode = true\n")
+                f.write("\tbare = false\n")
+            
+            return encode_simple_string("OK")
+        except Exception as e:
+            print(f"Error initializing git repository: {e}")
+            return encode_error(f"ERR {str(e)}")
+    elif command == "CAT-FILE":
+        # Read a git blob object
+        if len(command_parts) < 3:
+            return encode_error("ERR wrong number of arguments for 'cat-file' command")
+        
+        flag = command_parts[1]
+        blob_sha = command_parts[2]
+        
+        if flag != "-p":
+            return encode_error("ERR unsupported cat-file flag")
+        
+        content = read_git_blob(blob_sha)
+        if content is None:
+            return encode_error(f"ERR object not found: {blob_sha}")
+        
+        # Return the content without a trailing newline
+        # Use sys.stdout.buffer to write raw bytes without encoding
+        return content
     elif command == "KEYS":
         if len(command_parts) < 2:
             return encode_error("ERR wrong number of arguments for 'keys' command")
@@ -1865,142 +1980,11 @@ def execute_command(command_parts, is_propagated=False, conn_id=None):
         else:
             return encode_null_array()
     elif command == "SETBIT":
-        if len(command_parts) < 4:
-            return encode_error("ERR wrong number of arguments for 'setbit' command")
-        
-        key = command_parts[1]
-        
-        try:
-            offset = int(command_parts[2])
-            value = int(command_parts[3])
-        except ValueError:
-            return encode_error("ERR value is not an integer or out of range")
-        
-        if offset < 0 or offset > 536870911:
-            return encode_error("ERR bit offset is not an integer or out of range")
-        
-        if value not in (0, 1):
-            return encode_error("ERR bit is not an integer or out of range")
-        
-        with store_lock:
-            if is_key_expired(key):
-                bitmap_bytes = bytearray()
-            else:
-                if key in store:
-                    existing = store[key]
-                    if isinstance(existing, bytes):
-                        bitmap_bytes = bytearray(existing)
-                    else:
-                        return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
-                else:
-                    bitmap_bytes = bytearray()
-            
-            byte_offset = offset // 8
-            bit_offset = 7 - (offset % 8)
-            
-            if byte_offset >= len(bitmap_bytes):
-                bitmap_bytes.extend(bytearray(byte_offset + 1 - len(bitmap_bytes)))
-            
-            old_byte = bitmap_bytes[byte_offset]
-            old_bit = (old_byte >> bit_offset) & 1
-            
-            if value == 1:
-                bitmap_bytes[byte_offset] |= (1 << bit_offset)
-            else:
-                bitmap_bytes[byte_offset] &= ~(1 << bit_offset)
-            
-            store[key] = bytes(bitmap_bytes)
-            expiry_times.pop(key, None)
-        
-        if not is_propagated:
-            mark_key_dirty(key)
-        
-        return encode_integer(old_bit)
+        return handle_setbit(command_parts, store, store_lock, is_key_expired, expiry_times, mark_key_dirty, is_propagated)
     elif command == "GETBIT":
-        if len(command_parts) < 3:
-            return encode_error("ERR wrong number of arguments for 'getbit' command")
-        
-        key = command_parts[1]
-        
-        try:
-            offset = int(command_parts[2])
-        except ValueError:
-            return encode_error("ERR value is not an integer or out of range")
-        
-        if offset < 0 or offset > 536870911:
-            return encode_error("ERR bit offset is not an integer or out of range")
-        
-        with store_lock:
-            if is_key_expired(key) or key not in store:
-                return encode_integer(0)
-            
-            existing = store[key]
-            if isinstance(existing, bytes):
-                bitmap_bytes = bytearray(existing)
-            elif isinstance(existing, str):
-                bitmap_bytes = bytearray(existing.encode("utf-8"))
-            else:
-                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
-            
-            byte_offset = offset // 8
-            bit_offset = 7 - (offset % 8)
-            
-            if byte_offset >= len(bitmap_bytes):
-                return encode_integer(0)
-            
-            byte_val = bitmap_bytes[byte_offset]
-            bit_val = (byte_val >> bit_offset) & 1
-            
-            return encode_integer(bit_val)
+        return handle_getbit(command_parts, store, store_lock, is_key_expired)
     elif command == "BITCOUNT":
-        if len(command_parts) < 2:
-            return encode_error("ERR wrong number of arguments for 'bitcount' command")
-        
-        key = command_parts[1]
-        start = None
-        end = None
-        
-        if len(command_parts) >= 4:
-            try:
-                start = int(command_parts[2])
-                end = int(command_parts[3])
-            except ValueError:
-                return encode_error("ERR value is not an integer or out of range")
-        
-        with store_lock:
-            if is_key_expired(key) or key not in store:
-                return encode_integer(0)
-            
-            existing = store[key]
-            if isinstance(existing, bytes):
-                bitmap_bytes = bytearray(existing)
-            else:
-                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
-            
-            if start is None:
-                bytes_to_count = bitmap_bytes
-            else:
-                length = len(bitmap_bytes)
-                if start < 0:
-                    start = max(0, length + start)
-                if end < 0:
-                    end = max(0, length + end)
-                
-                start = max(0, min(start, length))
-                end = max(0, min(end, length))
-                
-                if start > end:
-                    bytes_to_count = bytearray()
-                else:
-                    bytes_to_count = bitmap_bytes[start:end + 1]
-            
-            bit_count = 0
-            for byte in bytes_to_count:
-                while byte:
-                    byte &= byte - 1
-                    bit_count += 1
-            
-            return encode_integer(bit_count)
+        return handle_bitcount(command_parts, store, store_lock, is_key_expired)
     elif command == "STRLEN":
         if len(command_parts) < 2:
             return encode_error("ERR wrong number of arguments for 'strlen' command")
@@ -2019,66 +2003,7 @@ def execute_command(command_parts, is_propagated=False, conn_id=None):
             else:
                 return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
     elif command == "BITOP":
-        if len(command_parts) < 4:
-            return encode_error("ERR wrong number of arguments for 'bitop' command")
-        
-        operation = command_parts[1].upper()
-        dest_key = command_parts[2]
-        source_keys = command_parts[3:]
-        
-        if operation not in ("AND", "OR", "XOR", "NOT"):
-            return encode_error("ERR syntax error")
-        
-        if operation == "NOT" and len(source_keys) != 1:
-            return encode_error("ERR BITOP NOT takes exactly 1 source key")
-        elif len(source_keys) < 1:
-            return encode_error("ERR at least 1 source key is needed for BITOP")
-        
-        with store_lock:
-            source_bitmaps = []
-            max_len = 0
-            
-            for src_key in source_keys:
-                if is_key_expired(src_key) or src_key not in store:
-                    bitmap_bytes = bytearray()
-                else:
-                    existing = store[src_key]
-                    if isinstance(existing, bytes):
-                        bitmap_bytes = bytearray(existing)
-                    else:
-                        return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
-                
-                source_bitmaps.append(bitmap_bytes)
-                max_len = max(max_len, len(bitmap_bytes))
-            
-            for i in range(len(source_bitmaps)):
-                if len(source_bitmaps[i]) < max_len:
-                    source_bitmaps[i].extend(bytearray(max_len - len(source_bitmaps[i])))
-            
-            if operation == "AND":
-                result_bitmap = bytearray([0xFF] * max_len) if max_len > 0 else bytearray()
-                for src_bitmap in source_bitmaps:
-                    for i in range(max_len):
-                        result_bitmap[i] &= src_bitmap[i]
-            elif operation == "OR":
-                result_bitmap = bytearray([0x00] * max_len) if max_len > 0 else bytearray()
-                for src_bitmap in source_bitmaps:
-                    for i in range(max_len):
-                        result_bitmap[i] |= src_bitmap[i]
-            elif operation == "XOR":
-                result_bitmap = bytearray([0x00] * max_len) if max_len > 0 else bytearray()
-                for src_bitmap in source_bitmaps:
-                    for i in range(max_len):
-                        result_bitmap[i] ^= src_bitmap[i]
-            elif operation == "NOT":
-                result_bitmap = bytearray()
-                if len(source_bitmaps) > 0:
-                    result_bitmap = bytearray([~byte & 0xFF for byte in source_bitmaps[0]])
-            
-            store[dest_key] = bytes(result_bitmap)
-            expiry_times.pop(dest_key, None)
-            
-            return encode_integer(len(result_bitmap))
+        return handle_bitop(command_parts, store, store_lock, is_key_expired, expiry_times, mark_key_dirty, is_propagated)
     elif command == "ACL":
       if len(command_parts) < 2:
         return encode_error("ERR wrong number of arguments for 'acl' command")
