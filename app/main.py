@@ -22,6 +22,9 @@ from app.bitmaps_handler import (
 from app.sorted_sets_handler import (
     handle_zadd, handle_zrem, handle_zrank, handle_zscore
 )
+from app.pubsub_handler import (
+    handle_publish, deliver_message_to_subscribers
+)
 
 
 # Global dictionary to store key-value pairs
@@ -667,31 +670,6 @@ def send_replconf_getack_to_replicas():
                     print(f"Removed replica {replica_id} due to connection error")
 
 
-def deliver_message_to_subscribers(channel_name, message_contents):
-    """
-    Deliver a published message to all subscribed clients.
-    """
-    message_response = b"*3\r\n"
-    message_response += b"$7\r\nmessage\r\n"
-    message_response += encode_bulk_string(channel_name)
-    message_response += encode_bulk_string(message_contents)
-    
-    with subscribers_lock:
-        if channel_name not in subscribers:
-            return
-        subscriber_list = list(subscribers[channel_name])
-    
-    with connection_sockets_lock:
-        for conn_id in subscriber_list:
-            if conn_id in connection_sockets:
-                try:
-                    conn_socket = connection_sockets[conn_id]
-                    conn_socket.sendall(message_response)
-                    print(f"Delivered message to subscriber {conn_id} on channel {channel_name}")
-                except (socket.error, BrokenPipeError) as e:
-                    print(f"Failed to deliver message to subscriber {conn_id}: {e}")
-
-
 # ============================================================================
 # RDB FILE PARSING FUNCTIONS
 # ============================================================================
@@ -988,14 +966,8 @@ def execute_command(command_parts, is_propagated=False, conn_id=None):
         channel_name = command_parts[1]
         message_contents = command_parts[2]
         
-        with subscribers_lock:
-            if channel_name in subscribers:
-                subscriber_count = len(subscribers[channel_name])
-            else:
-                subscriber_count = 0
-        
-        deliver_message_to_subscribers(channel_name, message_contents)
-        return encode_integer(subscriber_count)
+        return handle_publish(channel_name, message_contents, subscribers, subscribers_lock,
+                            connection_sockets, connection_sockets_lock)
     elif command == "INIT":
         # Initialize a new git repository
         try:
